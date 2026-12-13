@@ -3,6 +3,7 @@ import { NextResponse } from "next/server"
 import { env } from "./env"
 
 const COOKIE = "format-session"
+const MAX_AGE = 12 * 60 * 60
 
 export type SessionUser = {
   sub: string
@@ -22,9 +23,15 @@ function sign(body: string) {
   return createHmac("sha256", env().sessionSecret).update(body).digest("base64url")
 }
 
+function seal(data: Session) {
+  const now = Math.floor(Date.now() / 1000)
+  const exp = now + MAX_AGE
+  const body = Buffer.from(JSON.stringify({ ...data, exp })).toString("base64url")
+  return { token: `${body}.${sign(body)}`, maxAge: exp - now }
+}
+
 export function encodeSession(data: Session) {
-  const body = Buffer.from(JSON.stringify(data)).toString("base64url")
-  return `${body}.${sign(body)}`
+  return seal(data).token
 }
 
 export function readSession(req: Request): Session {
@@ -43,7 +50,10 @@ export function readSession(req: Request): Session {
   const b = Buffer.from(expected)
   if (a.length !== b.length || !timingSafeEqual(a, b)) return {}
   try {
-    return JSON.parse(Buffer.from(body, "base64url").toString()) as Session
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString()) as Session & { exp?: unknown }
+    const { exp, ...session } = parsed
+    if (typeof exp !== "number" || !Number.isFinite(exp) || exp * 1000 <= Date.now()) return {}
+    return session
   } catch {
     return {}
   }
@@ -64,7 +74,8 @@ export function withSession(res: NextResponse, data: Session | null) {
     res.cookies.set(COOKIE, "", cookieOptions(0))
     return res
   }
-  res.cookies.set(COOKIE, encodeSession(data), cookieOptions(12 * 60 * 60))
+  const sealed = seal(data)
+  res.cookies.set(COOKIE, sealed.token, cookieOptions(sealed.maxAge))
   return res
 }
 

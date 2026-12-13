@@ -1,3 +1,5 @@
+import { decodeHtmlEntities, isGmailHost } from './urls'
+
 // Client-side Gmail API integration to automatically fetch attachment images
 
 interface GmailAttachmentInfo {
@@ -246,16 +248,11 @@ export const gmailClient = new GmailAPIClient()
 
 export function parseGmailAttachmentUrl(url: string, _context?: { filename?: string, alt?: string, imgTag?: string }): GmailAttachmentInfo | null {
   try {
-    // Decode HTML entities first
-    const decodedUrl = url
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-    
-    console.log('📧 Parsing Gmail URL:', decodedUrl.substring(0, 120) + '...')
-    
+    const decodedUrl = decodeHtmlEntities(url)
     const urlObj = new URL(decodedUrl)
+    const host = urlObj.hostname.toLowerCase().replace(/\.$/, '')
+    if (urlObj.protocol !== 'https:' || !isGmailHost(host)) return null
+    console.log('📧 Parsing Gmail URL:', decodedUrl.substring(0, 120) + '...')
     
     // Extract key parameters from Gmail attachment URL
     const attid = urlObj.searchParams.get('attid')
@@ -293,29 +290,19 @@ export function parseGmailAttachmentUrl(url: string, _context?: { filename?: str
 }
 
 export async function convertGmailAttachmentsToDataUris(html: string): Promise<{ html: string; processed: number; failed: number }> {
-  // Find all Gmail attachment URLs in the HTML
-  const gmailImageRegex = /<img[^>]*src="(https:\/\/mail\.google\.com\/[^"]*)"[^>]*>/g
-  const matches: RegExpExecArray[] = []
-  let match
-  while ((match = gmailImageRegex.exec(html)) !== null) {
-    matches.push(match)
-  }
-  
+  const matches = [...html.matchAll(/<img\b[^>]*\bsrc\s*=\s*"([^"]*)"/gi)].flatMap((match) => {
+    const gmailUrl = match[1] || ''
+    const attachmentInfo = parseGmailAttachmentUrl(gmailUrl)
+    return attachmentInfo ? [{ gmailUrl, attachmentInfo }] : []
+  })
+
   console.log(`📧 Found ${matches.length} Gmail attachment images`)
-  
+
   let processedHtml = html
   let processed = 0
   let failed = 0
-  
-  for (const match of matches) {
-    const [, gmailUrl] = match
-    
-    const attachmentInfo = parseGmailAttachmentUrl(gmailUrl)
-    if (!attachmentInfo) {
-      console.error('❌ Could not parse Gmail URL:', gmailUrl)
-      failed++
-      continue
-    }
+
+  for (const { gmailUrl, attachmentInfo } of matches) {
     
     try {
       console.log('📥 Downloading Gmail attachment...')
@@ -373,8 +360,7 @@ export async function convertGmailAttachmentsToDataUris(html: string): Promise<{
           mimeType: dataUri.split(';')[0].replace('data:', '')
         })
         
-        // Replace the Gmail URL with data URI in HTML
-        processedHtml = processedHtml.replace(gmailUrl, dataUri)
+        processedHtml = processedHtml.split(gmailUrl).join(dataUri)
         processed++
         console.log('✅ Converted Gmail attachment to data URI')
       } else {
@@ -390,5 +376,8 @@ export async function convertGmailAttachmentsToDataUris(html: string): Promise<{
 }
 
 export function hasGmailAttachments(html: string): boolean {
-  return html.includes('mail.google.com') && html.includes('attid=')
+  for (const match of html.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    if (parseGmailAttachmentUrl(match[1] || match[2] || '')) return true
+  }
+  return false
 }

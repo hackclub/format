@@ -1,6 +1,7 @@
 import { createHash } from "crypto"
 import { lookup } from "dns/promises"
-import { BlockList } from "net"
+import https from "https"
+import { BlockList, isIP } from "net"
 import sharp from "sharp"
 import { env } from "./env"
 import { exists, objectKey, publicUrl, upload } from "./r2"
@@ -15,10 +16,20 @@ blocked.addSubnet("100.64.0.0", 10)
 blocked.addSubnet("127.0.0.0", 8)
 blocked.addSubnet("169.254.0.0", 16)
 blocked.addSubnet("172.16.0.0", 12)
+blocked.addSubnet("192.0.0.0", 24)
+blocked.addSubnet("192.0.2.0", 24)
 blocked.addSubnet("192.168.0.0", 16)
+blocked.addSubnet("198.18.0.0", 15)
+blocked.addSubnet("198.51.100.0", 24)
+blocked.addSubnet("203.0.113.0", 24)
+blocked.addSubnet("224.0.0.0", 4)
+blocked.addSubnet("240.0.0.0", 4)
+blocked.addAddress("::", "ipv6")
 blocked.addAddress("::1", "ipv6")
 blocked.addSubnet("fc00::", 7, "ipv6")
 blocked.addSubnet("fe80::", 10, "ipv6")
+blocked.addSubnet("2001:db8::", 32, "ipv6")
+blocked.addSubnet("ff00::", 8, "ipv6")
 
 export type Asset = {
   url: string
@@ -51,37 +62,139 @@ function mimeOf(format?: string) {
   return ""
 }
 
-async function assertPublic(url: URL) {
+function bareHost(hostname: string) {
+  return hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase()
+}
+
+function mappedV4(address: string) {
+  const dotted = address.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/)
+  if (dotted) return dotted[1]
+  const hex = address.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+  if (!hex) return ""
+  const hi = Number.parseInt(hex[1], 16)
+  const lo = Number.parseInt(hex[2], 16)
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`
+}
+
+function isBlocked(address: string) {
+  const mapped = mappedV4(address)
+  if (mapped) return blocked.check(mapped, "ipv4")
+  const family = isIP(address)
+  if (family === 4) return blocked.check(address, "ipv4")
+  if (family === 6) return blocked.check(address, "ipv6")
+  return true
+}
+
+async function resolvePublic(url: URL) {
   if (url.protocol !== "https:") throw new Error("only HTTPS URLs are allowed")
   if (url.username || url.password) throw new Error("URLs with credentials are not allowed")
-  const host = url.hostname.replace(/^\[|\]$/g, "")
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+  const host = bareHost(url.hostname)
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host === "metadata.google.internal" ||
+    host === "metadata.google.com"
+  ) {
     throw new Error("private hosts are not allowed")
   }
-  const records = await lookup(host, { all: true, verbatim: true })
-  for (const rec of records) {
-    const family = rec.family === 6 ? "ipv6" : "ipv4"
-    if (blocked.check(rec.address, family)) throw new Error("private addresses are not allowed")
+  const literalFamily = isIP(mappedV4(host) || host)
+  if (literalFamily !== 0) {
+    const address = mappedV4(host) || host
+    if (isBlocked(address)) throw new Error("private addresses are not allowed")
+    return { address, family: literalFamily === 6 ? 6 : 4 }
   }
+  const records = await lookup(host, { all: true, verbatim: true })
+  if (records.length === 0) throw new Error("host did not resolve")
+  for (const rec of records) {
+    if (isBlocked(rec.address)) throw new Error("private addresses are not allowed")
+  }
+  const chosen = records[0]
+  return { address: chosen.address, family: chosen.family === 6 ? 6 : 4 }
+}
+
+function fetchPinned(url: URL, address: string, family: number) {
+  return new Promise<{ status: number; location: string; data: Buffer; type: string }>((resolve, reject) => {
+    // codeql[js/request-forgery] pinned to the address checked in resolvePublic
+    const req = https.request(
+      {
+        method: "GET",
+        hostname: bareHost(url.hostname),
+        port: url.port || 443,
+        path: `${url.pathname}${url.search}`,
+        servername: bareHost(url.hostname),
+        agent: false,
+        timeout: 15_000,
+        headers: {
+          Host: url.host,
+          "User-Agent": "format.hackclub.com/1.0",
+          Accept: "image/*,*/*;q=0.8",
+        },
+        lookup: ((_hostname, options, callback) => {
+          const cb = typeof options === "function" ? options : callback
+          const all = typeof options === "object" && options !== null && "all" in options && options.all
+          if (all) {
+            cb(null, [{ address, family }])
+            return
+          }
+          cb(null, address, family)
+        }) as NonNullable<https.RequestOptions["lookup"]>,
+      },
+      (res) => {
+        const status = res.statusCode || 0
+        const loc = res.headers.location
+        const location = Array.isArray(loc) ? loc[0] || "" : loc || ""
+        if (status >= 300 && status < 400) {
+          res.resume()
+          resolve({ status, location, data: Buffer.alloc(0), type: "" })
+          return
+        }
+        const declared = Number(res.headers["content-length"])
+        if (Number.isFinite(declared) && declared > MAX_BYTES) {
+          res.destroy()
+          req.destroy()
+          reject(new Error("file too large"))
+          return
+        }
+        const chunks: Buffer[] = []
+        let total = 0
+        const fail = (err: Error) => {
+          res.destroy()
+          req.destroy()
+          reject(err)
+        }
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length
+          if (total > MAX_BYTES) {
+            fail(new Error("file too large"))
+            return
+          }
+          chunks.push(chunk)
+        })
+        res.on("error", fail)
+        res.on("end", () => {
+          const raw = res.headers["content-type"]
+          const header = Array.isArray(raw) ? raw[0] : raw || ""
+          resolve({ status, location: "", data: Buffer.concat(chunks), type: header.split(";")[0].trim() })
+        })
+      },
+    )
+    req.on("timeout", () => req.destroy(new Error("request timed out")))
+    req.on("error", reject)
+    req.end()
+  })
 }
 
 async function fetchUrl(target: string, hops = 0): Promise<{ data: Buffer; type: string }> {
   const url = new URL(target)
-  await assertPublic(url)
-  const res = await fetch(url, {
-    redirect: "manual",
-    headers: { "User-Agent": "format.hackclub.com/1.0" },
-  })
+  const pinned = await resolvePublic(url)
+  const res = await fetchPinned(url, pinned.address, pinned.family)
   if (res.status >= 300 && res.status < 400) {
-    const loc = res.headers.get("location")
-    if (!loc || hops >= 3) throw new Error("too many redirects")
-    return fetchUrl(new URL(loc, url).toString(), hops + 1)
+    if (!res.location || hops >= 3) throw new Error("too many redirects")
+    return fetchUrl(new URL(res.location, url).toString(), hops + 1)
   }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const data = Buffer.from(await res.arrayBuffer())
-  if (data.length > MAX_BYTES) throw new Error("file too large")
-  const type = (res.headers.get("content-type") || "").split(";")[0].trim()
-  return { data, type }
+  if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`)
+  return { data: res.data, type: res.type }
 }
 
 function parseDataUri(dataUri: string) {

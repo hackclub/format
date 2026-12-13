@@ -3,7 +3,7 @@ import { env } from "./env"
 
 const SCOPES = ["openid", "profile", "email", "https://www.googleapis.com/auth/gmail.readonly"]
 
-export function oauthPair() {
+export function pkcePair() {
   const verifier = randomBytes(32).toString("base64url")
   const challenge = createHash("sha256").update(verifier).digest("base64url")
   const state = randomBytes(32).toString("base64url")

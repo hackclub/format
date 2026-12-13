@@ -13,6 +13,10 @@ import { useOAuthTokens } from '@/hooks/useOAuthTokens'
 
 
 
+function plainText(html: string) {
+  return new DOMParser().parseFromString(html, 'text/html').body.textContent ?? ''
+}
+
 // Dynamically import Editor to avoid SSR issues
 const Editor = dynamic(() => import('@/components/Editor'), {
   ssr: false,
@@ -70,7 +74,7 @@ export default function HomePage() {
       await navigator.clipboard.write([
         new ClipboardItem({
           'text/html': new Blob([normalizedResult.html], { type: 'text/html' }),
-          'text/plain': new Blob([normalizedResult.html.replace(/<[^>]*>/g, '')], { type: 'text/plain' }),
+          'text/plain': new Blob([plainText(normalizedResult.html)], { type: 'text/plain' }),
         }),
       ])
       
